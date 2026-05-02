@@ -1,0 +1,43 @@
+{
+  "_comment": "Sample signals for IMS. POST each entry to POST /api/signals or use /api/signals/batch",
+  "scenario": "RDBMS outage cascading to MCP and API",
+  "signals": [
+    {
+      "component_id": "RDBMS_PRIMARY_01",
+      "component_type": "RDBMS",
+      "error_code": "CONN_TIMEOUT",
+      "error_message": "Connection pool exhausted after 30s timeout",
+      "latency_ms": 30000,
+      "metadata": { "pod": "db-pod-1", "region": "us-east-1", "connections_active": 200 }
+    },
+    {
+      "component_id": "MCP_HOST_GATEWAY",
+      "component_type": "MCP_HOST",
+      "error_code": "UPSTREAM_FAILURE",
+      "error_message": "Dependency RDBMS_PRIMARY_01 unavailable - circuit breaker OPEN",
+      "latency_ms": 5000
+    },
+    {
+      "component_id": "REST_API_GATEWAY",
+      "component_type": "API",
+      "error_code": "503",
+      "error_message": "Service Unavailable - downstream timeout",
+      "error_rate": 0.72,
+      "latency_ms": 12000
+    },
+    {
+      "component_id": "CACHE_CLUSTER_01",
+      "component_type": "CACHE",
+      "error_code": "EVICTION_HIGH",
+      "error_message": "Cache eviction rate exceeded threshold",
+      "metadata": { "hit_rate": 0.28, "evictions_per_sec": 8200 }
+    },
+    {
+      "component_id": "KAFKA_EVENTS_QUEUE",
+      "component_type": "QUEUE",
+      "error_code": "LAG_HIGH",
+      "error_message": "Consumer group ims-processor lag: 42000 messages",
+      "queue_depth": 42000
+    }
+  ]
+}
