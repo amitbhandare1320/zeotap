@@ -1,4 +1,4 @@
-const { getAlertStrategy, SEVERITY } = require('../src/workflow/alertStrategy');
+const { getAlertStrategy, SEVERITY } = require('../src/workflow/alertingStrategy');
 
 describe('Alert Strategy Pattern', () => {
   test('RDBMS components get P0 severity', () => {

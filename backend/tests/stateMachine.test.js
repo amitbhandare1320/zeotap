@@ -4,7 +4,7 @@ const {
   STATES,
   InvalidTransitionError,
   RCARequiredError,
-} = require('../src/workflow/stateMachine');
+} = require('../src/workflow/workItemState');
 
 describe('Work Item State Machine', () => {
   describe('Valid transitions', () => {

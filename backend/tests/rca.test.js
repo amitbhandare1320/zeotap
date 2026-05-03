@@ -155,7 +155,7 @@ describe('WorkItem State Transitions', () => {
 });
 
 describe('Ring Buffer', () => {
-  const RingBuffer = require('../src/ingestion/ringBuffer');
+  const { RingBuffer } = require('../src/ingestion/ringBuffer');
 
   test('accepts items up to capacity', () => {
     const buf = new RingBuffer(3);

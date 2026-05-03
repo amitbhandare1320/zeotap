@@ -1,4 +1,4 @@
-const { SignalBuffer } = require('../src/ingestion/buffer');
+const { SignalBuffer } = require('../src/ingestion/ringBuffer');
 
 describe('SignalBuffer', () => {
   test('accepts signals up to capacity', () => {

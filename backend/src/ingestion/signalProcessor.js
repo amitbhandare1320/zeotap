@@ -1,6 +1,6 @@
 const { v4: uuidv4 } = require('uuid');
 const EventEmitter = require('events');
-const RingBuffer = require('./ringBuffer');
+const { RingBuffer } = require('./ringBuffer');
 const redis = require('../storage/redis');
 const mongo = require('../storage/mongo');
 const postgres = require('../storage/postgres');

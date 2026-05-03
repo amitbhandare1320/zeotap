@@ -1,107 +1,129 @@
 /**
  * STATE PATTERN — Work Item Lifecycle
  * OPEN → INVESTIGATING → RESOLVED → CLOSED
- * Each state encapsulates valid transitions and guards.
+ *
+ * Exports:
+ *   createState(stateName)  — factory for pure (non-DB) state objects used in tests
+ *   WorkItemStateMachine    — DB-backed state machine used by the API
+ *   validateRCA(rca)        — standalone RCA validation (throws RCARequiredError)
+ *   STATES, InvalidTransitionError, RCARequiredError
  */
 
 const postgres = require('../storage/postgres');
-const redis = require('../storage/redis');
 const logger = require('../logger');
 
-const STATES = { OPEN: 'OPEN', INVESTIGATING: 'INVESTIGATING', RESOLVED: 'RESOLVED', CLOSED: 'CLOSED' };
+// ── Constants ──────────────────────────────────────────────────────────────────
+const STATES = {
+  OPEN: 'OPEN',
+  INVESTIGATING: 'INVESTIGATING',
+  RESOLVED: 'RESOLVED',
+  CLOSED: 'CLOSED',
+};
 
-class WorkItemState {
-  constructor(workItem) {
-    this.workItem = workItem;
-  }
-  async transition(newStatus, payload = {}) {
-    throw new Error(`Invalid transition from ${this.workItem.status} to ${newStatus}`);
+// ── Custom errors ──────────────────────────────────────────────────────────────
+class InvalidTransitionError extends Error {
+  constructor(from, to) {
+    super(`TRANSITION_BLOCKED: Cannot transition from ${from} to ${to}`);
+    this.name = 'InvalidTransitionError';
   }
 }
 
-class OpenState extends WorkItemState {
-  async transition(newStatus, payload) {
-    if (newStatus === STATES.INVESTIGATING) {
-      return transitionTo(this.workItem, STATES.INVESTIGATING, {});
+class RCARequiredError extends Error {
+  constructor(msg) {
+    super(msg || 'RCA_REQUIRED: RCA must be submitted before closing an incident');
+    this.name = 'RCARequiredError';
+  }
+}
+
+// ── RCA Validation (pure, synchronous) ────────────────────────────────────────
+const REQUIRED_RCA_FIELDS = ['incident_start', 'incident_end', 'root_cause_category', 'fix_applied', 'prevention_steps'];
+
+function validateRCA(rca) {
+  if (!rca) throw new RCARequiredError('RCA object is missing');
+
+  const missing = REQUIRED_RCA_FIELDS.filter(f => !rca[f] || String(rca[f]).trim() === '');
+  if (missing.length) throw new RCARequiredError(`RCA missing required fields: ${missing.join(', ')}`);
+
+  const start = new Date(rca.incident_start);
+  const end = new Date(rca.incident_end);
+  if (isNaN(start) || isNaN(end)) throw new RCARequiredError('RCA dates are invalid');
+  if (end <= start) throw new RCARequiredError('RCA incident_end must be after incident_start');
+}
+
+// ── Pure State classes (for unit tests — no DB calls) ─────────────────────────
+const VALID_TRANSITIONS = {
+  [STATES.OPEN]: [STATES.INVESTIGATING],
+  [STATES.INVESTIGATING]: [STATES.RESOLVED, STATES.OPEN],
+  [STATES.RESOLVED]: [STATES.CLOSED],
+  [STATES.CLOSED]: [],
+};
+
+class State {
+  constructor(name) { this.name = name; }
+
+  transition(newState, payload = {}) {
+    const allowed = VALID_TRANSITIONS[this.name] || [];
+    if (!allowed.includes(newState)) {
+      throw new InvalidTransitionError(this.name, newState);
     }
-    await super.transition(newStatus);
-  }
-}
-
-class InvestigatingState extends WorkItemState {
-  async transition(newStatus, payload) {
-    if (newStatus === STATES.RESOLVED) {
-      return transitionTo(this.workItem, STATES.RESOLVED, { resolved_at: new Date() });
+    if (newState === STATES.CLOSED) {
+      validateRCA(payload.rca); // throws RCARequiredError if invalid
     }
-    if (newStatus === STATES.OPEN) {
-      // Allow rollback to OPEN
-      return transitionTo(this.workItem, STATES.OPEN, {});
+    return createState(newState);
+  }
+}
+
+function createState(stateName) {
+  if (!STATES[stateName]) throw new Error(`Unknown state: ${stateName}`);
+  return new State(stateName);
+}
+
+// ── DB-backed State Machine (used by API routes) ───────────────────────────────
+async function dbTransition(workItemId, newStatus, payload = {}) {
+  const result = await postgres.query('SELECT * FROM work_items WHERE id = $1', [workItemId]);
+  if (!result.rows.length) throw new Error('Work item not found');
+  const workItem = result.rows[0];
+
+  // Validate transition is structurally valid (no DB calls)
+  const allowed = VALID_TRANSITIONS[workItem.status] || [];
+  if (!allowed.includes(newStatus)) {
+    throw new InvalidTransitionError(workItem.status, newStatus);
+  }
+
+  // DB-specific extra guard for CLOSED: RCA record must exist in DB
+  if (newStatus === STATES.CLOSED) {
+    const rcaCheck = await postgres.query(
+      'SELECT id FROM rca_records WHERE work_item_id = $1', [workItemId]
+    );
+    if (!rcaCheck.rows.length) {
+      throw new Error('TRANSITION_BLOCKED: RCA must be submitted before closing an incident');
     }
-    await super.transition(newStatus);
   }
-}
 
-class ResolvedState extends WorkItemState {
-  async transition(newStatus, payload) {
-    if (newStatus === STATES.CLOSED) {
-      // Guard: RCA must exist and be complete
-      const rcaCheck = await postgres.query(
-        'SELECT id FROM rca_records WHERE work_item_id = $1', [this.workItem.id]
-      );
-      if (!rcaCheck.rows.length) {
-        throw new Error('TRANSITION_BLOCKED: RCA must be submitted before closing an incident');
-      }
-      return transitionTo(this.workItem, STATES.CLOSED, { closed_at: new Date() });
-    }
-    await super.transition(newStatus);
-  }
-}
-
-class ClosedState extends WorkItemState {
-  async transition(newStatus, payload) {
-    throw new Error('TRANSITION_BLOCKED: Closed incidents cannot be reopened');
-  }
-}
-
-async function transitionTo(workItem, newStatus, extra = {}) {
   const sets = ['status = $2', 'updated_at = NOW()'];
-  const values = [workItem.id, newStatus];
-  let paramIdx = 3;
+  const values = [workItemId, newStatus];
+  let pi = 3;
+  if (newStatus === STATES.RESOLVED) { sets.push(`resolved_at = $${pi++}`); values.push(new Date()); }
+  if (newStatus === STATES.CLOSED) { sets.push(`closed_at = $${pi++}`); values.push(new Date()); }
 
-  if (extra.resolved_at) { sets.push(`resolved_at = $${paramIdx++}`); values.push(extra.resolved_at); }
-  if (extra.closed_at) { sets.push(`closed_at = $${paramIdx++}`); values.push(extra.closed_at); }
-
-  const result = await postgres.query(
-    `UPDATE work_items SET ${sets.join(', ')} WHERE id = $1 RETURNING *`,
-    values
+  const updated = await postgres.query(
+    `UPDATE work_items SET ${sets.join(', ')} WHERE id = $1 RETURNING *`, values
   );
-  const updated = result.rows[0];
-  logger.info('Work item transition', { id: workItem.id, from: workItem.status, to: newStatus });
-
-  // Invalidate dashboard cache
-  await redis.setDashboardState(null).catch(() => {});
-
-  return updated;
+  logger.info('Work item transition', { id: workItemId, from: workItem.status, to: newStatus });
+  return updated.rows[0];
 }
 
 class WorkItemStateMachine {
-  static getState(workItem) {
-    switch (workItem.status) {
-      case STATES.OPEN: return new OpenState(workItem);
-      case STATES.INVESTIGATING: return new InvestigatingState(workItem);
-      case STATES.RESOLVED: return new ResolvedState(workItem);
-      case STATES.CLOSED: return new ClosedState(workItem);
-      default: throw new Error(`Unknown state: ${workItem.status}`);
-    }
-  }
-
   static async transition(workItemId, newStatus, payload = {}) {
-    const result = await postgres.query('SELECT * FROM work_items WHERE id = $1', [workItemId]);
-    if (!result.rows.length) throw new Error('Work item not found');
-    const workItem = result.rows[0];
-    const state = WorkItemStateMachine.getState(workItem);
-    return state.transition(newStatus, payload);
+    return dbTransition(workItemId, newStatus, payload);
   }
 }
 
-module.exports = { WorkItemStateMachine, STATES };
+module.exports = {
+  createState,
+  validateRCA,
+  STATES,
+  InvalidTransitionError,
+  RCARequiredError,
+  WorkItemStateMachine,
+};

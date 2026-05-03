@@ -1,85 +1,89 @@
 /**
  * STRATEGY PATTERN — Alerting
  * Different component types use different alert severities and notification channels.
+ * Each strategy exposes: getSeverity(signal), getNotificationChannels(signal), alert(signal)
  */
 
-// Component type detection
-const COMPONENT_SEVERITY_MAP = {
-  RDBMS: 'P0',
-  DB: 'P0',
-  POSTGRES: 'P0',
-  MYSQL: 'P0',
-  API: 'P1',
-  SERVICE: 'P1',
-  MCP: 'P1',
-  QUEUE: 'P1',
-  KAFKA: 'P1',
-  CACHE: 'P2',
-  REDIS: 'P2',
-  NOSQL: 'P2',
-  MONGO: 'P2',
-};
+const SEVERITY = { P0: 'P0', P1: 'P1', P2: 'P2', P3: 'P3' };
 
-class BaseAlertStrategy {
-  constructor(severity) {
-    this.severity = severity;
-  }
+// ── Base Strategy ──────────────────────────────────────────────────────────────
+class AlertStrategy {
+  getSeverity(_signal) { return SEVERITY.P3; }
+  getNotificationChannels(_signal) { return ['slack']; }
   getAlertInfo(signal) {
+    const sev = this.getSeverity(signal);
     return {
-      severity: this.severity,
-      title: `[${this.severity}] ${signal.componentId} — ${signal.signalType || 'INCIDENT'}`,
+      severity: sev,
+      title: `[${sev}] ${signal.componentId} — ${signal.signalType || 'INCIDENT'}`,
       description: signal.message || `Automated alert for ${signal.componentId}`,
     };
   }
-  async alert(signal) { /* Override in real impl to send PagerDuty/Slack/etc */ }
+  async alert(signal) {
+    const sev = this.getSeverity(signal);
+    console.log(`[${sev}] Alert: ${signal.componentId} — ${signal.message}`);
+  }
 }
 
-class P0DatabaseAlertStrategy extends BaseAlertStrategy {
-  constructor() { super('P0'); }
+// ── P0 — Database / RDBMS ─────────────────────────────────────────────────────
+class DatabaseAlertStrategy extends AlertStrategy {
+  getSeverity(_signal) { return SEVERITY.P0; }
+  getNotificationChannels(_signal) { return ['pagerduty', 'slack', 'email']; }
   async alert(signal) {
-    // In production: wake on-call, send PagerDuty P0
     console.error(`🚨 P0 CRITICAL: Database incident — ${signal.componentId}: ${signal.message}`);
   }
 }
 
-class P1ServiceAlertStrategy extends BaseAlertStrategy {
-  constructor() { super('P1'); }
+// ── P1 — Services / MCP / Queues ──────────────────────────────────────────────
+class ServiceAlertStrategy extends AlertStrategy {
+  getSeverity(_signal) { return SEVERITY.P1; }
+  getNotificationChannels(_signal) { return ['pagerduty', 'slack']; }
   async alert(signal) {
     console.warn(`⚠️  P1 HIGH: Service incident — ${signal.componentId}: ${signal.message}`);
   }
 }
 
-class P2CacheAlertStrategy extends BaseAlertStrategy {
-  constructor() { super('P2'); }
+// ── P2 — Cache ────────────────────────────────────────────────────────────────
+class CacheAlertStrategy extends AlertStrategy {
+  getSeverity(_signal) { return SEVERITY.P2; }
+  getNotificationChannels(_signal) { return ['slack']; }
   async alert(signal) {
     console.info(`ℹ️  P2 MEDIUM: Cache incident — ${signal.componentId}: ${signal.message}`);
   }
 }
 
-class P3DefaultAlertStrategy extends BaseAlertStrategy {
-  constructor() { super('P3'); }
-  async alert(signal) {
-    console.log(`📋 P3 LOW: Incident — ${signal.componentId}: ${signal.message}`);
+// ── API — dynamic severity based on error_rate ────────────────────────────────
+class ApiAlertStrategy extends AlertStrategy {
+  getSeverity(signal) {
+    const errorRate = signal?.error_rate ?? signal?.metadata?.error_rate ?? 0;
+    return errorRate >= 0.5 ? SEVERITY.P0 : SEVERITY.P1;
+  }
+  getNotificationChannels(signal) {
+    return this.getSeverity(signal) === SEVERITY.P0
+      ? ['pagerduty', 'slack']
+      : ['slack'];
   }
 }
 
-function getAlertStrategy(componentId, fallbackSeverity) {
-  const upperComponent = (componentId || '').toUpperCase();
-  let severity = fallbackSeverity;
-
-  for (const [keyword, sev] of Object.entries(COMPONENT_SEVERITY_MAP)) {
-    if (upperComponent.includes(keyword)) {
-      severity = sev;
-      break;
-    }
-  }
-
-  switch (severity) {
-    case 'P0': return new P0DatabaseAlertStrategy();
-    case 'P1': return new P1ServiceAlertStrategy();
-    case 'P2': return new P2CacheAlertStrategy();
-    default: return new P3DefaultAlertStrategy();
-  }
+// ── P3 — Default / Unknown ────────────────────────────────────────────────────
+class DefaultAlertStrategy extends AlertStrategy {
+  getSeverity(_signal) { return SEVERITY.P3; }
+  getNotificationChannels(_signal) { return ['slack']; }
 }
 
-module.exports = { getAlertStrategy };
+// ── Factory ───────────────────────────────────────────────────────────────────
+const COMPONENT_STRATEGY_MAP = [
+  { keywords: ['POSTGRES', 'MYSQL', 'RDBMS', 'DATABASE', 'DB_'],   Strategy: DatabaseAlertStrategy },
+  { keywords: ['CACHE', 'REDIS', 'MEMCACHE'],                       Strategy: CacheAlertStrategy },
+  { keywords: ['API', 'REST', 'GATEWAY', 'HTTP'],                   Strategy: ApiAlertStrategy },
+  { keywords: ['MCP', 'SERVICE', 'KAFKA', 'QUEUE', 'TOPIC'],        Strategy: ServiceAlertStrategy },
+];
+
+function getAlertStrategy(componentId) {
+  const upper = (componentId || '').toUpperCase();
+  for (const { keywords, Strategy } of COMPONENT_STRATEGY_MAP) {
+    if (keywords.some(k => upper.includes(k))) return new Strategy();
+  }
+  return new DefaultAlertStrategy();
+}
+
+module.exports = { getAlertStrategy, SEVERITY, AlertStrategy };
